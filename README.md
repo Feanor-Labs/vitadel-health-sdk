@@ -2,7 +2,7 @@
 
 VitadelHealth is a Swift package. Add it to your iPhone app, and your app's users can send their Apple Health data to the Vitadel Data API. Vitadel turns that data into sleep, recovery and activity scores that you read through the API.
 
-The package has no screens. It asks Health for access when you tell it to, reads the data, and uploads it. It keeps uploads in a file queue, so a dropped network or a killed app loses nothing.
+The package has no screens. It asks Health for access when you tell it to, reads the data and workouts, and uploads them. It keeps uploads in a file queue, so a dropped network or a killed app loses nothing.
 
 ## Requirements
 
@@ -10,6 +10,7 @@ The package has no screens. It asks Health for access when you tell it to, reads
 - Xcode 16 or later (Swift 6 toolchain)
 - A Vitadel application with a server API key that has the `link:write` scope
 - A server of your own. The server asks Vitadel for a token and hands it to the app. The API key never goes in the app.
+- A HealthKit entitlement with Background Delivery, if you want uploads while the app is closed.
 - No third-party dependencies. The package uses only Apple frameworks.
 
 ## Install
@@ -49,16 +50,16 @@ curl -X POST "https://app.vitadel.com/api/v1/users/usr_123/sdk-token" \
 { "token": "…", "expiresAt": "2027-01-13T18:20:00.000Z" }
 ```
 
-Send only `token` to the signed-in user's app, over your own authenticated API. The token lives 30 days and works for that one user on that one device.
+Send only `token` to the signed-in user's app, over your own authenticated API. It is a refresh token for that one user. Give the app a new one only when the person signs in or `onTokenExpired` asks.
 
 ### 2. Your app uses it
 
 ```swift
 import VitadelHealth
 
-// At launch. Both lines are optional, except the last one if you want background delivery.
+// At launch. Set onTokenExpired. Add the last line if you want background delivery.
 VitadelHealth.shared.configure()
-VitadelHealth.shared.onTokenExpired = { await myServer.newVitadelToken() }   // returns String?
+VitadelHealth.shared.onTokenExpired = { await myServer.newVitadelToken() }   // returns String?, set this
 VitadelHealth.shared.enableBackgroundDelivery()
 
 // After the person signs in:
@@ -72,15 +73,15 @@ What each call does:
 | Call | What it does |
 | --- | --- |
 | `configure(baseURL:logger:)` | Optional. Points the package at a staging server, or sends its log lines to your logger. Call it once, before anything else. The default is `https://app.vitadel.com`. |
-| `onTokenExpired` | The package calls it when the token has expired or the server refused it. Return a new token from your server, or `nil`. With `nil`, the call that needed a token throws `tokenExpired`. Queued data stays and goes out after a new token arrives. |
-| `connect(token:)` | Stores the token in the Keychain (this device only, readable after first unlock) and asks Vitadel when it expires. Call it once after sign-in, not at every launch. Throws `tokenExpired` if Vitadel refuses the token. |
+| `onTokenExpired` | Set it. It is how a lost session comes back. The package calls it when Vitadel no longer knows the session. Return a new token from your server (the same kind you give `connect`), or `nil`. With `nil`, the call that needed a session throws `tokenExpired`. Queued data stays and goes out after a new token arrives. |
+| `connect(token:)` | Trades the token for a session at once and stores the session in the Keychain (this device only, readable after first unlock). Call it once after sign-in, not at every launch. Throws `tokenExpired` if Vitadel refuses the token and `noNetwork` if it cannot be reached. Both leave nothing stored, so you can try the same token again. If the token is for a different person than the one connected before, the first person's queue, sync state and read positions are deleted first. |
 | `requestAuthorization(_:)` | Shows the Health permission sheet. Pass a set of `HealthDataKind` to read fewer kinds. The default is all of them. iOS shows the sheet once. The person changes the answer later in Settings. |
 | `sync()` | Reads Health and uploads it. The first run sends the last 90 days, in several requests of at most 31 days. Later runs send the days since the last sync, never fewer than the last four. Returns a `SyncResult`. |
 | `enableBackgroundDelivery()` | Asks Health to wake your app when sleep, heart or activity data changes, and uploads the change. Call it at every launch, for example in `application(_:didFinishLaunchingWithOptions:)` or your `App` initializer. It does nothing until the package is connected. |
-| `disconnect()` | Ends the session on Vitadel, deletes the token, the queue and the sync state from the device, and stops background delivery. Call it when the person signs out. |
+| `disconnect()` | Ends the session on Vitadel (best effort), deletes the session, the queue and the sync state from the device, and stops background delivery. Call it when the person signs out. |
 | `status` | `isConnected`, `lastSyncAt` (when Vitadel last accepted an upload) and `pendingUploads` (requests waiting in the queue). |
 
-The token refreshes itself. When less than a week of life is left, the next call that needs it swaps it for a new one. If a token expires while the app is closed, the package calls `onTokenExpired` the next time it needs one.
+The session renews itself. A session lasts 180 days without use. Each renewal starts the 180 days again, so a session stays alive while the app opens at least twice a year. The package renews when the access token has less than an hour left, or when Vitadel refuses it. Each renewal replaces both tokens, and the package saves the new pair before it uses it. If the session is gone (the app was unused for 180 days, or your server revoked it), the package calls `onTokenExpired`. If you leave it unset, the person has to sign in again.
 
 A small working app is in [`Example/VitadelHealthExampleApp.swift`](Example/VitadelHealthExampleApp.swift).
 
@@ -108,18 +109,20 @@ Ask for what you need. Reading less makes App Review easier. The package reads n
 | Sleeping wrist temperature | `.sleepingWristTemperature` | Daily average in degrees Celsius, on the day the night ends. |
 | Body mass | `.bodyWeight` | Daily average in kilograms. |
 | Body fat percentage | `.bodyFat` | Daily average, percent. |
+| Workouts | `.workouts` | Each workout: its id, type (running, walking, hiking, cycling, swimming, strength, hiit, yoga, rowing, elliptical or other), start, time zone, duration, elapsed time, distance, active energy, average and maximum heart rate, and whether it was indoors. It travels in the request of the day it starts in. To measure a workout, the package also reads heart rate, active energy and distance. It sends those only as the workout's numbers. |
 
-Workouts, location, heart rate samples and clinical records are not read.
+Routes, splits, location, heart rate samples outside workouts and clinical records are not read.
 
 A day is a calendar day in the device's time zone. A night belongs to the day it ends on. The upload names the time zone it used.
 
 ## Uploads and the queue
 
 - `sync()` reads Health, writes the requests to a queue of files, then sends them oldest first. A file leaves the queue when Vitadel accepts it.
+- The queue holds at most one read's requests. A `sync()` that starts with requests still waiting reads back to the oldest waiting day (90 days at most), drops the waiting files, and queues the new read in their place. Ten failed syncs leave the same few files as one. Nothing inside 90 days is lost.
 - Sending a request twice is safe. Vitadel stores each day and each sleep session by id and date, so a repeat replaces the same record.
 - With no network, `sync()` throws `noNetwork`. The requests stay in the queue and go out on the next `sync()`.
 - If Vitadel refuses a request for good (HTTP 400, 413 or 422), the package removes that request from the queue, because sending it again cannot work. It then throws `serverRefused`.
-- A reinstall removes the queue. The Keychain keeps the token. The first sync after a reinstall sends the last 90 days again.
+- A reinstall removes the queue. The Keychain keeps the session. The first sync after a reinstall sends the last 90 days again.
 
 ## Errors
 
@@ -128,11 +131,11 @@ Every call throws a `VitadelHealthError`.
 | Case | When | What to do |
 | --- | --- | --- |
 | `notConnected` | `sync()` before `connect(token:)`, or after `disconnect()` | Connect. |
-| `tokenExpired` | The token expired or was refused, and `onTokenExpired` returned `nil`. Also `connect(token:)` with a token Vitadel refuses. | Get a new token from your server and call `connect(token:)`. |
+| `tokenExpired` | The session is gone and `onTokenExpired` returned `nil` or is not set. Also `connect(token:)` with a token Vitadel refuses. | Get a new token from your server and call `connect(token:)`. |
 | `healthDataUnavailable` | Health data does not exist on this device | Hide the feature. |
 | `accessNotRequested` | The person has not seen the Health permission sheet | Call `requestAuthorization()`. |
 | `noNetwork` | The request did not reach Vitadel | Nothing. The data is queued. Call `sync()` again later. |
-| `planFull` | Your Vitadel plan has no room for this user (HTTP 402) | Upgrade the plan. The data stays queued. |
+| `planFull` | Your Vitadel plan has no room for this user (HTTP 402, `plan_limit_exceeded`) | Upgrade the plan. The data stays queued. |
 | `serverRefused(status:code:)` | Vitadel answered with another error. `code` is the `code` field of its answer. | Read the status and code. A 5xx or 429 passes: try again later. |
 | `unexpected(String)` | A file write or a Health query failed | Log it. |
 
@@ -140,9 +143,11 @@ Health does not tell an app whether the person allowed reading. If they said no,
 
 ## Background delivery
 
-`enableBackgroundDelivery()` registers a Health observer for sleep, heart rate variability, resting heart rate, active energy, steps and exercise time, with the `immediate` frequency. When one changes, the package records what changed, waits 20 seconds for more changes, and syncs. If the sync fails because of the network or a server fault, it tries again after 60 seconds while the process lives. Otherwise the queue goes out on the next launch or the next `sync()`.
+`enableBackgroundDelivery()` registers a Health observer for sleep, heart rate variability, resting heart rate, active energy, steps, exercise time and workouts, with the `immediate` frequency. When one changes, the package records what changed and waits about 3 seconds for more changes, since one event often brings several. Then it runs one sync for all of them.
 
-The package always calls Health's completion handler, once, so Health keeps waking your app. iOS decides how often to wake it. Do not rely on a fixed schedule. Also call `sync()` when the app opens.
+Health gives each wake a completion handler, and iOS may suspend the app once the handler runs. So the package holds each handler until that sync ends, and calls it once. A slow sync does not hold it past about 20 seconds. Then the handler runs, and the sync goes on while iOS lets it. If the sync fails because of the network or a server fault, it tries again after 60 seconds while the process lives. Otherwise the queue goes out on the next launch or the next `sync()`.
+
+iOS decides how often to wake your app. Do not rely on a fixed schedule. Also call `sync()` when the app opens.
 
 Types outside that list (VO2 max, respiratory rate, blood oxygen, wrist temperature, weight, body fat) travel with the next sync of any kind.
 
@@ -174,7 +179,7 @@ The package is not legal advice. Read the current guidelines before you submit.
 
 ## Privacy
 
-On the device, the package keeps the token in the Keychain (this device only) and the queue, the sync state and Health query anchors in `Application Support/VitadelHealth`. That folder stays out of device backups. Files stay readable while the phone is locked, after the first unlock, so background delivery works.
+On the device, the package keeps the session (both tokens) in the Keychain (this device only) and the queue, the sync state and Health query anchors in `Application Support/VitadelHealth`. That folder stays out of device backups. Files stay readable while the phone is locked, after the first unlock, so background delivery works.
 
 To Vitadel, the package sends the upload requests above to `https://app.vitadel.com` over HTTPS. It sends nothing to any other host. It has no analytics.
 
