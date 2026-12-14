@@ -1,28 +1,36 @@
 import Foundation
 
-/// Owns the token: stores it, renews it before it runs out, and asks the app for a new one
-/// when it has expired or the server refused it.
+/// Owns the session: trades the refresh token the developer's server hands over, keeps the access
+/// token fresh, and asks the app for a new refresh token when the session is gone.
+///
+/// The server rotates the pair on every refresh and the old refresh token stops working. So each new
+/// pair goes into the Keychain before anything else uses it.
 actor TokenManager {
-    /// Refresh when less than this is left.
-    static let refreshWindow: TimeInterval = 7 * 24 * 60 * 60
+    /// Refresh when less than this is left on the access token.
+    static let refreshWindow: TimeInterval = 60 * 60
 
     private let store: any TokenStoring
     private let client: APIClient
     private let renewCallback: @Sendable () -> (@Sendable () async -> String?)?
+    private let userChanged: @Sendable () -> Void
     private let now: @Sendable () -> Date
     private let log: @Sendable (String) -> Void
     private var inFlight: Task<String, Error>?
+    /// Counts how often a different person's session replaced the stored one.
+    private(set) var userGeneration = 0
 
     init(
         store: any TokenStoring,
         client: APIClient,
         renewCallback: @escaping @Sendable () -> (@Sendable () async -> String?)?,
+        userChanged: @escaping @Sendable () -> Void = {},
         now: @escaping @Sendable () -> Date = { Date() },
         log: @escaping @Sendable (String) -> Void
     ) {
         self.store = store
         self.client = client
         self.renewCallback = renewCallback
+        self.userChanged = userChanged
         self.now = now
         self.log = log
     }
@@ -31,35 +39,22 @@ actor TokenManager {
 
     // MARK: - Connect and disconnect
 
-    /// Stores the token the app's server minted. One refresh call then tells the package when it
-    /// expires. A token the server refuses is not kept.
-    func connect(token: String) async throws {
-        guard !token.isEmpty else { throw VitadelHealthError.tokenExpired }
-        try store.save(StoredToken(token: token, expiresAt: nil))
-        do {
-            try await refresh(StoredToken(token: token, expiresAt: nil))
-        } catch let error as VitadelHealthError {
-            switch error {
-            case .tokenExpired:
-                store.clear()
-                throw error
-            case .serverRefused(let status, _) where (400..<500).contains(status) && status != 429:
-                store.clear()
-                throw error
-            default:
-                // No network or a server fault: keep the token. The first sync learns the expiry.
-                log("Connected without an expiry date: \(error)")
-            }
-        }
+    /// Trades the refresh token for a session and stores it. Throws `.tokenExpired` if the server
+    /// refuses the token and `.noNetwork` if it cannot be reached; in both cases nothing is stored
+    /// and the token is still good to try again. If the session belongs to another person than the
+    /// stored one, `userChanged` runs before the new session is stored.
+    func connect(refreshToken: String) async throws {
+        guard !refreshToken.isEmpty else { throw VitadelHealthError.tokenExpired }
+        try await trade(refreshToken)
     }
 
-    /// Ends the session on the server, best effort, and forgets the token.
+    /// Ends the session on the server, best effort, and forgets it.
     func disconnect() async {
         inFlight?.cancel()
         inFlight = nil
         if let stored = store.load() {
-            do { try await client.deleteSession(token: stored.token) } catch {
-                log("The server session was not deleted: \(error)")
+            do { try await client.revoke(refreshToken: stored.refreshToken) } catch {
+                log("The server session was not ended: \(error)")
             }
         }
         store.clear()
@@ -67,15 +62,15 @@ actor TokenManager {
 
     // MARK: - Tokens for requests
 
-    /// A token that is good to send now. Refreshes when under a week is left.
+    /// An access token that is good to send now. Refreshes when under an hour is left.
     func validToken() async throws -> String {
         try await singleFlight { try await self.resolveToken() }
     }
 
-    /// The server refused `rejected`. Asks the app for another. A refresh cannot help:
-    /// the server would refuse the old token.
+    /// The server refused the access token `rejected`. Refreshes once. A session the server no longer
+    /// knows goes to the app for a new refresh token.
     func replacement(for rejected: String) async throws -> String {
-        try await singleFlight { try await self.askApp(unlessReplaced: rejected) }
+        try await singleFlight { try await self.refreshAfterRefusal(of: rejected) }
     }
 
     // MARK: - Private
@@ -90,46 +85,54 @@ actor TokenManager {
 
     private func resolveToken() async throws -> String {
         guard let stored = store.load() else { throw VitadelHealthError.notConnected }
-        let current = now()
-        if let expiresAt = stored.expiresAt, expiresAt <= current {
-            return try await askApp(unlessReplaced: nil)
-        }
-        let timeLeft = stored.expiresAt.map { $0.timeIntervalSince(current) }
-        guard timeLeft == nil || timeLeft! < Self.refreshWindow else { return stored.token }
+        let timeLeft = stored.accessExpiresAt.timeIntervalSince(now())
+        guard timeLeft < Self.refreshWindow else { return stored.accessToken }
         do {
-            return try await refresh(stored)
+            return try await trade(stored.refreshToken)
         } catch VitadelHealthError.tokenExpired {
-            return try await askApp(unlessReplaced: stored.token)
+            return try await askApp()
         } catch {
-            // The token still has life, or its expiry is unknown. Let the upload find out.
-            log("Token refresh failed: \(error)")
-            return stored.token
+            // The access token may still have life: let the upload find out.
+            if timeLeft > 0 { return stored.accessToken }
+            throw error
         }
     }
 
+    private func refreshAfterRefusal(of rejected: String) async throws -> String {
+        guard let stored = store.load() else { throw VitadelHealthError.notConnected }
+        if stored.accessToken != rejected { return stored.accessToken }
+        do {
+            return try await trade(stored.refreshToken)
+        } catch VitadelHealthError.tokenExpired {
+            return try await askApp()
+        }
+    }
+
+    /// The refresh token is refused: the session is gone. Ask the app for a new one.
+    private func askApp() async throws -> String {
+        guard let callback = renewCallback(), let refreshToken = await callback(), !refreshToken.isEmpty else {
+            throw VitadelHealthError.tokenExpired
+        }
+        return try await trade(refreshToken)
+    }
+
+    /// One refresh call. Stores the answer, then returns the new access token.
     @discardableResult
-    private func refresh(_ stored: StoredToken) async throws -> String {
-        let grant = try await client.refresh(token: stored.token)
-        try store.save(StoredToken(token: grant.token, expiresAt: grant.expiresAt))
-        return grant.token
-    }
-
-    private func askApp(unlessReplaced rejected: String?) async throws -> String {
-        if let rejected, let stored = store.load(), stored.token != rejected {
-            return stored.token
+    private func trade(_ refreshToken: String) async throws -> String {
+        let grant = try await client.exchange(refreshToken: refreshToken)
+        let previous = store.load()?.externalUserId
+        let next = grant.externalUserId ?? previous
+        if let previous, let next, previous != next {
+            userGeneration += 1
+            userChanged()
         }
-        guard let callback = renewCallback(), let token = await callback(), !token.isEmpty else {
-            throw VitadelHealthError.tokenExpired
-        }
-        try store.save(StoredToken(token: token, expiresAt: nil))
-        do {
-            return try await refresh(StoredToken(token: token, expiresAt: nil))
-        } catch VitadelHealthError.tokenExpired {
-            store.clear()
-            throw VitadelHealthError.tokenExpired
-        } catch {
-            log("Renewed token kept without an expiry date: \(error)")
-            return token
-        }
+        try store.save(StoredSession(
+            accessToken: grant.accessToken,
+            refreshToken: grant.refreshToken,
+            accessExpiresAt: grant.accessExpiresAt,
+            refreshExpiresAt: grant.refreshExpiresAt,
+            externalUserId: next
+        ))
+        return grant.accessToken
     }
 }

@@ -40,6 +40,7 @@ final class FakeHealthSource: HealthDataSource, @unchecked Sendable {
     var vitals: [VitalMetric: [VitalSample]] = [:]
     var calendar = TestCalendar.losAngeles
     var changes: [ObservedType: Date] = [:]
+    var workoutSamples: [WorkoutSample] = []
 
     func needsAuthorizationRequest(for kinds: Set<HealthDataKind>) async throws -> Bool { needsAuthorization }
     func requestAuthorization(for kinds: Set<HealthDataKind>) async throws {}
@@ -73,6 +74,10 @@ final class FakeHealthSource: HealthDataSource, @unchecked Sendable {
             return every
         }
         return (buckets[metric] ?? []).filter { $0.start >= start && $0.start < end }
+    }
+
+    func workouts(from start: Date, to end: Date) async throws -> [WorkoutSample] {
+        workoutSamples.filter { $0.start >= start && $0.start <= end }
     }
 
     func vitalSamples(_ metric: VitalMetric, from start: Date, to end: Date) async -> [VitalSample] {
@@ -171,25 +176,39 @@ final class StubURLProtocol: URLProtocol {
 
 final class MemoryTokenStore: TokenStoring, @unchecked Sendable {
     private let lock = NSLock()
-    private var token: StoredToken?
+    private var session: StoredSession?
 
-    init(_ token: StoredToken? = nil) { self.token = token }
+    init(_ session: StoredSession? = nil) { self.session = session }
 
-    func load() -> StoredToken? { lock.withLock { token } }
-    func save(_ token: StoredToken) throws { lock.withLock { self.token = token } }
-    func clear() { lock.withLock { token = nil } }
+    func load() -> StoredSession? { lock.withLock { session } }
+    func save(_ session: StoredSession) throws { lock.withLock { self.session = session } }
+    func clear() { lock.withLock { session = nil } }
 }
 
 // MARK: - JSON replies
 
 enum Reply {
-    static func token(_ token: String, expiresAt: Date) -> Data {
-        let text = expiresAt.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
-        return Data(#"{"token":"\#(token)","expiresAt":"\#(text)"}"#.utf8)
+    /// `POST /api/sdk/token/refresh` answers `{ token: {...}, subject: { externalUserId } }`.
+    static func tokens(
+        access: String,
+        refresh: String,
+        accessExpiresAt: Date,
+        refreshExpiresAt: Date = Date(timeIntervalSince1970: 1_800_000_000),
+        user: String? = "u_1"
+    ) -> Data {
+        func text(_ date: Date) -> String { date.formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true)) }
+        let subject = user.map { #","subject":{"externalUserId":"\#($0)"}"# } ?? ""
+        return Data(#"{"token":{"accessToken":"\#(access)","refreshToken":"\#(refresh)","tokenType":"Bearer","accessExpiresAt":"\#(text(accessExpiresAt))","refreshExpiresAt":"\#(text(refreshExpiresAt))","scopes":["/sdk/health/*"]}\#(subject)}"#.utf8)
     }
 
     static let accepted = Data(#"{"accepted":{"workouts":0,"days":1,"sleepSessions":0}}"#.utf8)
     static func error(_ code: String) -> Data { Data(#"{"error":"nope","code":"\#(code)"}"#.utf8) }
+}
+
+enum Path {
+    static let upload = "/api/sdk/health/apple-health"
+    static let refresh = "/api/sdk/token/refresh"
+    static let revoke = "/api/sdk/token/revoke"
 }
 
 func makeTemporaryDirectory() -> URL {
@@ -197,3 +216,7 @@ func makeTemporaryDirectory() -> URL {
 }
 
 struct StubError: Error {}
+
+func jsonObject(_ data: Data) -> [String: Any] {
+    (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+}

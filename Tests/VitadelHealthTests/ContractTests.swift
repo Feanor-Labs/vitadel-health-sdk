@@ -11,6 +11,8 @@ final class ContractTests: XCTestCase {
         let dailyMetricsNeverSent: [String]
         let sleepSessions: [String: String]
         let sleepSessionsRequired: [String]
+        let workouts: [String: String]
+        let workoutsRequired: [String]
     }
 
     private func loadContract() throws -> Contract {
@@ -79,6 +81,28 @@ final class ContractTests: XCTestCase {
         for (key, value) in object {
             XCTAssertEqual(allowed[key], jsonType(value), "key \(key)", file: file, line: line)
         }
+    }
+
+    private func fullWorkout() -> WorkoutUpload {
+        WorkoutUpload(
+            activityId: "8C0E3B6A-0000-4000-8000-000000000001", type: "running",
+            startTimeUtc: "2026-03-10T15:00:00.000Z", timezone: "America/Los_Angeles",
+            durationSec: 3_000, elapsedTimeSec: 3_300, distanceM: 8_000.5, calories: 520.4,
+            avgHr: 151, maxHr: 178, isIndoor: false
+        )
+    }
+
+    func testWorkoutKeysAndTypesMatchTheServerContract() throws {
+        let contract = try loadContract()
+        let body = UploadBody(workouts: [fullWorkout()], dailyMetrics: [], sleepSessions: [])
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body.encoded()) as? [String: Any])
+        let workout = try XCTUnwrap((object["workouts"] as? [[String: Any]])?.first)
+        assertMatches(workout, contract.workouts)
+        XCTAssertEqual(Set(workout.keys), Set(contract.workouts.keys))
+        XCTAssertTrue(Set(contract.workoutsRequired).isSubset(of: workout.keys))
+        // Health UUIDs are the workout's id.
+        XCTAssertNotNil(UUID(uuidString: try XCTUnwrap(workout["activityId"] as? String)))
+        XCTAssertFalse(body.isEmpty)
     }
 
     func testBodyKeysAndTypesMatchTheServerContract() throws {

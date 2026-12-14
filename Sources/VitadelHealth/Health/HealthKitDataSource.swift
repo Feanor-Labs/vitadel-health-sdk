@@ -40,6 +40,16 @@ final class HealthKitDataSource: HealthDataSource, @unchecked Sendable {
                 identifiers.append(HKQuantityType.quantityType(forIdentifier: .appleSleepingWristTemperature))
             case .bodyWeight: identifiers.append(HKQuantityType.quantityType(forIdentifier: .bodyMass))
             case .bodyFat: identifiers.append(HKQuantityType.quantityType(forIdentifier: .bodyFatPercentage))
+            case .workouts:
+                // Heart rate, energy and distance are read only to measure a workout.
+                identifiers.append(HKObjectType.workoutType())
+                identifiers.append(contentsOf: [
+                    HKQuantityType.quantityType(forIdentifier: .heartRate),
+                    HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned),
+                    HKQuantityType.quantityType(forIdentifier: .distanceWalkingRunning),
+                    HKQuantityType.quantityType(forIdentifier: .distanceCycling),
+                    HKQuantityType.quantityType(forIdentifier: .distanceSwimming),
+                ])
             }
         }
         if needsSleep { identifiers.append(HKCategoryType.categoryType(forIdentifier: .sleepAnalysis)) }
@@ -54,6 +64,7 @@ final class HealthKitDataSource: HealthDataSource, @unchecked Sendable {
         case .activeEnergy: return HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned)
         case .steps: return HKQuantityType.quantityType(forIdentifier: .stepCount)
         case .exerciseMinutes: return HKQuantityType.quantityType(forIdentifier: .appleExerciseTime)
+        case .workouts: return HKObjectType.workoutType()
         }
     }
 
@@ -221,6 +232,64 @@ final class HealthKitDataSource: HealthDataSource, @unchecked Sendable {
         return samples
             .filter { $0.quantity.is(compatibleWith: unit) }
             .map { VitalSample(endDate: $0.endDate, value: $0.quantity.doubleValue(for: unit)) }
+    }
+
+    // MARK: - Workouts
+
+    func workouts(from start: Date, to end: Date) async throws -> [WorkoutSample] {
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let descriptor = HKSampleQueryDescriptor(
+            predicates: [.workout(predicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)],
+            limit: HKObjectQueryNoLimit
+        )
+        return try await descriptor.result(for: store).map(Self.sample(from:))
+    }
+
+    private static func sample(from workout: HKWorkout) -> WorkoutSample {
+        func sum(_ identifier: HKQuantityTypeIdentifier, _ unit: HKUnit) -> Double? {
+            guard let type = HKQuantityType.quantityType(forIdentifier: identifier) else { return nil }
+            return workout.statistics(for: type)?.sumQuantity()?.doubleValue(for: unit)
+        }
+        let beatsPerMinute = HKUnit.count().unitDivided(by: .minute())
+        let heartRate = HKQuantityType.quantityType(forIdentifier: .heartRate).flatMap { workout.statistics(for: $0) }
+        // Statistics first. A workout saved the old way carries only the totals.
+        let distance = sum(.distanceWalkingRunning, .meter())
+            ?? sum(.distanceCycling, .meter())
+            ?? sum(.distanceSwimming, .meter())
+            ?? workout.totalDistance?.doubleValue(for: .meter())
+        let energy = sum(.activeEnergyBurned, .kilocalorie())
+            ?? workout.totalEnergyBurned?.doubleValue(for: .kilocalorie())
+        return WorkoutSample(
+            id: workout.uuid.uuidString,
+            type: workoutType(for: workout.workoutActivityType),
+            start: workout.startDate,
+            end: workout.endDate,
+            duration: workout.duration,
+            distanceMeters: distance,
+            activeEnergyKcal: energy,
+            averageHeartRate: heartRate?.averageQuantity()?.doubleValue(for: beatsPerMinute),
+            maximumHeartRate: heartRate?.maximumQuantity()?.doubleValue(for: beatsPerMinute),
+            isIndoor: (workout.metadata?[HKMetadataKeyIndoorWorkout] as? NSNumber)?.boolValue,
+            timeZoneIdentifier: workout.metadata?[HKMetadataKeyTimeZone] as? String
+        )
+    }
+
+    /// The upload's type names. Anything not listed is `other`.
+    static func workoutType(for activity: HKWorkoutActivityType) -> String {
+        switch activity {
+        case .running: return "running"
+        case .walking: return "walking"
+        case .hiking: return "hiking"
+        case .cycling: return "cycling"
+        case .swimming: return "swimming"
+        case .traditionalStrengthTraining, .functionalStrengthTraining: return "strength"
+        case .highIntensityIntervalTraining: return "hiit"
+        case .yoga: return "yoga"
+        case .rowing: return "rowing"
+        case .elliptical: return "elliptical"
+        default: return "other"
+        }
     }
 
     // MARK: - Changes

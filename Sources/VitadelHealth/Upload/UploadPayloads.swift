@@ -70,13 +70,32 @@ struct SleepSessionUpload: Encodable, Equatable {
     var isNap: Bool
 }
 
-/// The request body. The iPhone app sends `workouts` empty too: it does not read workouts.
+/// A workout. Routes, splits and series are not sent.
+struct WorkoutUpload: Encodable, Equatable {
+    /// The workout's Health UUID. The server upserts on it.
+    var activityId: String
+    /// One of running, walking, hiking, cycling, swimming, strength, hiit, yoga, rowing, elliptical, other.
+    var type: String
+    var startTimeUtc: String
+    var timezone: String
+    /// The workout's own duration, which leaves out paused time.
+    var durationSec: Int
+    /// End minus start.
+    var elapsedTimeSec: Int
+    var distanceM: Double?
+    /// Active energy in kilocalories.
+    var calories: Double?
+    var avgHr: Int?
+    var maxHr: Int?
+    var isIndoor: Bool?
+}
+
 struct UploadBody: Encodable, Equatable {
-    let workouts: [String] = []
+    var workouts: [WorkoutUpload] = []
     var dailyMetrics: [DailyMetricsUpload]
     var sleepSessions: [SleepSessionUpload]
 
-    var isEmpty: Bool { dailyMetrics.isEmpty && sleepSessions.isEmpty }
+    var isEmpty: Bool { workouts.isEmpty && dailyMetrics.isEmpty && sleepSessions.isEmpty }
 
     func encoded() throws -> Data {
         let encoder = JSONEncoder()

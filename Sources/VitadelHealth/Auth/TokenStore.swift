@@ -1,19 +1,23 @@
 import Foundation
 import Security
 
-struct StoredToken: Codable, Equatable, Sendable {
-    var token: String
-    /// Nil until the server has told us. `connect(token:)` only receives the token string.
-    var expiresAt: Date?
+/// One Keychain item: both tokens, when each expires, and who the session is for.
+struct StoredSession: Codable, Equatable, Sendable {
+    var accessToken: String
+    var refreshToken: String
+    var accessExpiresAt: Date
+    var refreshExpiresAt: Date
+    /// The developer's own id for the person, as the server reported it at connect.
+    var externalUserId: String?
 }
 
 protocol TokenStoring: Sendable {
-    func load() -> StoredToken?
-    func save(_ token: StoredToken) throws
+    func load() -> StoredSession?
+    func save(_ session: StoredSession) throws
     func clear()
 }
 
-/// Keeps the token in the Keychain, on this device only, readable after the first unlock so
+/// Keeps the session in the Keychain, on this device only, readable after the first unlock so
 /// background delivery can send while the phone is locked.
 final class KeychainTokenStore: TokenStoring, @unchecked Sendable {
     private let service: String
@@ -23,32 +27,32 @@ final class KeychainTokenStore: TokenStoring, @unchecked Sendable {
         self.service = service
     }
 
-    func load() -> StoredToken? {
+    func load() -> StoredSession? {
         var query = baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data else { return nil }
-        return try? JSONDecoder().decode(StoredToken.self, from: data)
+        return try? JSONDecoder().decode(StoredSession.self, from: data)
     }
 
-    func save(_ token: StoredToken) throws {
-        let data = try JSONEncoder().encode(token)
+    func save(_ session: StoredSession) throws {
+        let data = try JSONEncoder().encode(session)
         let update = SecItemUpdate(
             baseQuery as CFDictionary,
             [kSecValueData as String: data] as CFDictionary
         )
         if update == errSecSuccess { return }
         guard update == errSecItemNotFound else {
-            throw VitadelHealthError.unexpected("The Keychain refused the token (status \(update)).")
+            throw VitadelHealthError.unexpected("The Keychain refused the session (status \(update)).")
         }
         var add = baseQuery
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         let status = SecItemAdd(add as CFDictionary, nil)
         guard status == errSecSuccess else {
-            throw VitadelHealthError.unexpected("The Keychain refused the token (status \(status)).")
+            throw VitadelHealthError.unexpected("The Keychain refused the session (status \(status)).")
         }
     }
 

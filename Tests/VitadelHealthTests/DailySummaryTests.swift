@@ -254,6 +254,6 @@ final class DailySummaryTests: XCTestCase {
     func testHeartRateVariabilityAsksForSleepToo() {
         let types = HealthKitDataSource.readTypes(for: [.heartRateVariability]).map(\.identifier)
         XCTAssertEqual(Set(types), ["HKQuantityTypeIdentifierHeartRateVariabilitySDNN", "HKCategoryTypeIdentifierSleepAnalysis"])
-        XCTAssertEqual(HealthKitDataSource.readTypes(for: .all).count, 12)
+        XCTAssertEqual(HealthKitDataSource.readTypes(for: .all).count, 17)
     }
 }

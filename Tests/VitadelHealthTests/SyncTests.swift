@@ -1,3 +1,4 @@
+import HealthKit
 import XCTest
 @testable import VitadelHealth
 
@@ -17,7 +18,7 @@ final class SyncTests: XCTestCase {
 
         let uploads = rig.uploads()
         XCTAssertEqual(uploads.count, 3)
-        XCTAssertTrue(uploads.allSatisfy { $0.method == "POST" && $0.authorization == "Bearer tok" })
+        XCTAssertTrue(uploads.allSatisfy { $0.method == "POST" && $0.authorization == "Bearer access" })
         let sizes = try uploads.map { try rig.rows(in: $0).count }
         XCTAssertEqual(sizes, [29, 31, 31])
         let dates = try uploads.flatMap { try rig.rows(in: $0).compactMap { $0["dateLocal"] as? String } }
@@ -87,7 +88,6 @@ final class SyncTests: XCTestCase {
         let second = Rig(root: first.root)
         XCTAssertEqual(second.queue.count, 1)
         XCTAssertNotNil(second.state.state.syncedThrough)
-        second.source.fillEveryDay = [:]
         second.network.reset(ok())
         let result = try await second.engine.sync()
         XCTAssertEqual(result.uploads, 1)
@@ -158,16 +158,55 @@ final class SyncTests: XCTestCase {
 
     // MARK: - Tokens inside a sync
 
-    func testARefusedTokenAsksTheAppForANewOneAndRetries() async throws {
+    func testARefusedAccessTokenRefreshesOnceAndRetries() async throws {
         let rig = Rig()
         try rig.markSyncedOneDayAgo()
-        rig.replacement.value = "fresh"
         rig.network.reset { request in
             switch (request.path, request.authorization) {
-            case ("/api/v1/sdk/apple-health", "Bearer tok"): return (401, Reply.error("token_revoked"))
-            case ("/api/v1/sdk/token/refresh", "Bearer fresh"):
-                return (200, Reply.token("fresh2", expiresAt: Date(timeIntervalSince1970: 1_800_000_000)))
-            case ("/api/v1/sdk/apple-health", "Bearer fresh2"): return (200, Reply.accepted)
+            case (Path.upload, "Bearer access"): return (401, Reply.error("access_token_revoked"))
+            case (Path.refresh, nil):
+                return (200, Reply.tokens(access: "access2", refresh: "refresh2", accessExpiresAt: Date(timeIntervalSince1970: 1_773_430_000)))
+            case (Path.upload, "Bearer access2"): return (200, Reply.accepted)
+            default: return (500, Data())
+            }
+        }
+
+        let result = try await rig.engine.sync()
+
+        XCTAssertEqual(result.uploads, 1)
+        XCTAssertEqual(rig.callbackCalls.value, 0)
+        let refresh = try XCTUnwrap(rig.network.requests.first { $0.path == Path.refresh })
+        let body = jsonObject(refresh.body)
+        XCTAssertEqual(body["refreshToken"] as? String, "refresh")
+        XCTAssertEqual(body["accessTtlMinutes"] as? Int, 1_440)
+        XCTAssertEqual(body["refreshTtlDays"] as? Int, 180)
+        XCTAssertEqual(rig.tokenStore.load()?.refreshToken, "refresh2")
+    }
+
+    func testASecondRefusalAfterTheRefreshEndsTheSyncWithoutLooping() async throws {
+        let rig = Rig()
+        try rig.markSyncedOneDayAgo()
+        rig.network.reset { request in
+            request.path == Path.refresh
+                ? (200, Reply.tokens(access: "access2", refresh: "refresh2", accessExpiresAt: Date(timeIntervalSince1970: 1_773_430_000)))
+                : (401, Reply.error("invalid_access_token"))
+        }
+        await assertSyncThrows(rig, .tokenExpired)
+        XCTAssertEqual(rig.network.requests.filter { $0.path == Path.refresh }.count, 1)
+        XCTAssertEqual(rig.uploads().count, 2)
+    }
+
+    func testALostSessionAsksTheAppForANewTokenAndContinues() async throws {
+        let rig = Rig()
+        try rig.markSyncedOneDayAgo()
+        rig.replacement.value = "minted-again"
+        rig.network.reset { request in
+            switch (request.path, request.authorization) {
+            case (Path.upload, "Bearer access"): return (401, Reply.error("access_token_expired"))
+            case (Path.refresh, nil):
+                if jsonObject(request.body)["refreshToken"] as? String == "refresh" { return (401, Reply.error("invalid_refresh_token")) }
+                return (200, Reply.tokens(access: "access3", refresh: "refresh3", accessExpiresAt: Date(timeIntervalSince1970: 1_773_430_000)))
+            case (Path.upload, "Bearer access3"): return (200, Reply.accepted)
             default: return (500, Data())
             }
         }
@@ -176,20 +215,22 @@ final class SyncTests: XCTestCase {
 
         XCTAssertEqual(result.uploads, 1)
         XCTAssertEqual(rig.callbackCalls.value, 1)
-        XCTAssertEqual(rig.tokenStore.load()?.token, "fresh2")
+        XCTAssertEqual(rig.tokenStore.load()?.refreshToken, "refresh3")
     }
 
     func testWithoutANewTokenTheSyncThrowsTokenExpiredAndKeepsTheData() async throws {
         let rig = Rig()
         try rig.markSyncedOneDayAgo()
         rig.replacement.value = nil
-        rig.network.reset { _ in (401, Reply.error("token_expired")) }
+        rig.network.reset { request in
+            request.path == Path.refresh ? (401, Reply.error("refresh_token_expired")) : (401, Reply.error("access_token_expired"))
+        }
 
         await assertSyncThrows(rig, .tokenExpired)
 
         XCTAssertEqual(rig.callbackCalls.value, 1)
         XCTAssertEqual(rig.queue.count, 1)
-        XCTAssertEqual(rig.tokenStore.load()?.token, "tok") // still stored: the app may supply a new one later
+        XCTAssertEqual(rig.tokenStore.load()?.refreshToken, "refresh") // the app may supply a new token later
     }
 
     // MARK: - State and queue
@@ -229,5 +270,106 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(second.state.kinds, [.steps, .sleep])
         second.purge()
         XCTAssertNil(StateStore(directory: directory).state.lastUploadAt)
+    }
+
+    // MARK: - The queue stays bounded
+
+    func testTenRefusedSyncsLeaveOneReadsRequestsAndTheNextGoodSyncSendsEveryDayOnce() async throws {
+        let rig = Rig(token: Rig.session(accessLeft: 40 * 86_400))
+        try rig.markSyncedOneDayAgo()
+        rig.network.reset { _ in (503, Reply.error("overloaded")) }
+
+        for day in 1...10 {
+            _ = try? await rig.engine.sync()
+            XCTAssertEqual(rig.queue.count, 1, "after offline day \(day)")
+            rig.clock.value += 86_400
+        }
+
+        rig.network.reset(ok())
+        let result = try await rig.engine.sync()
+
+        let dates = try rig.uploads().flatMap { try rig.rows(in: $0).compactMap { $0["dateLocal"] as? String } }
+        XCTAssertEqual(dates.count, Set(dates).count)
+        XCTAssertEqual(dates.min(), "2026-03-09") // the oldest day of the first read that never went out
+        XCTAssertEqual(dates.max(), "2026-03-22")
+        XCTAssertEqual(dates.count, 14)
+        XCTAssertEqual(result.pendingUploads, 0)
+    }
+
+    func testAWaitingRequestPullsTheReadBackToItsOldestDayButNeverPastNinety() {
+        let queue = UploadQueue(directory: makeTemporaryDirectory())
+        let la = TestCalendar.losAngeles
+        let now = la.moment(2026, 3, 12, 15)
+        XCTAssertEqual(SyncEngine.daysBack(toReach: [], now: now, calendar: la), 0)
+        try? queue.enqueue(Data(), windowKey: "2026-03-02-to-2026-03-05")
+        try? queue.enqueue(Data(), windowKey: "2025-01-01-to-2025-01-31")
+        XCTAssertEqual(SyncEngine.daysBack(toReach: Array(queue.entries().prefix(1)), now: now, calendar: la), 10)
+        XCTAssertEqual(SyncEngine.daysBack(toReach: queue.entries(), now: now, calendar: la), 90)
+    }
+
+    // MARK: - Workouts
+
+    func testWorkoutsRideInTheRequestOfTheDayTheyStartIn() async throws {
+        let rig = Rig()
+        let la = TestCalendar.losAngeles
+        let start = la.moment(2026, 1, 31, 7)   // 40 days before March 12
+        rig.source.workoutSamples = [
+            WorkoutSample(
+                id: "W-1", type: "running", start: start, end: start.addingTimeInterval(3_300),
+                duration: 3_000, distanceMeters: 8_000, activeEnergyKcal: 520.4,
+                averageHeartRate: 151.4, maximumHeartRate: 178, isIndoor: false, timeZoneIdentifier: nil
+            ),
+        ]
+        rig.network.reset(ok())
+
+        let result = try await rig.engine.sync()
+
+        XCTAssertEqual(result.workouts, 1)
+        let carrying = try rig.uploads().filter { upload in
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: upload.body) as? [String: Any])
+            return !((object["workouts"] as? [Any]) ?? []).isEmpty
+        }
+        XCTAssertEqual(carrying.count, 1)
+        let rows = try rig.rows(in: carrying[0]).compactMap { $0["dateLocal"] as? String }
+        XCTAssertTrue(rows.contains("2026-01-31"))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: carrying[0].body) as? [String: Any])
+        let workout = try XCTUnwrap((object["workouts"] as? [[String: Any]])?.first)
+        XCTAssertEqual(workout["activityId"] as? String, "W-1")
+        XCTAssertEqual(workout["type"] as? String, "running")
+        XCTAssertEqual(workout["timezone"] as? String, "America/Los_Angeles")
+        XCTAssertEqual(workout["durationSec"] as? Int, 3_000)
+        XCTAssertEqual(workout["elapsedTimeSec"] as? Int, 3_300)
+        XCTAssertEqual(workout["avgHr"] as? Int, 151)
+        XCTAssertEqual(workout["maxHr"] as? Int, 178)
+        XCTAssertEqual(workout["calories"] as? Double, 520.4)
+        XCTAssertEqual(workout["isIndoor"] as? Bool, false)
+        XCTAssertEqual(workout["startTimeUtc"] as? String, "2026-01-31T15:00:00.000Z")
+    }
+
+    func testAWorkoutOnlyDayStillGoesOutAndMissingMeasuresStayOut() async throws {
+        let rig = Rig()
+        rig.source.fillEveryDay = [:]
+        let start = TestCalendar.losAngeles.moment(2026, 3, 11, 18)
+        rig.source.workoutSamples = [
+            WorkoutSample(
+                id: "W-2", type: "other", start: start, end: start.addingTimeInterval(1_800),
+                duration: 1_700, distanceMeters: 0, activeEnergyKcal: nil,
+                averageHeartRate: nil, maximumHeartRate: nil, isIndoor: nil, timeZoneIdentifier: "Europe/Berlin"
+            ),
+        ]
+        try rig.markSyncedOneDayAgo()
+        rig.network.reset(ok())
+        _ = try await rig.engine.sync()
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(rig.uploads().first).body) as? [String: Any])
+        let workout = try XCTUnwrap((object["workouts"] as? [[String: Any]])?.first)
+        XCTAssertEqual(Set(workout.keys), ["activityId", "type", "startTimeUtc", "timezone", "durationSec", "elapsedTimeSec"])
+        XCTAssertEqual(workout["timezone"] as? String, "Europe/Berlin")
+    }
+
+    func testActivityTypesMapToTheUploadsNames() {
+        XCTAssertEqual(HealthKitDataSource.workoutType(for: .running), "running")
+        XCTAssertEqual(HealthKitDataSource.workoutType(for: .functionalStrengthTraining), "strength")
+        XCTAssertEqual(HealthKitDataSource.workoutType(for: .highIntensityIntervalTraining), "hiit")
+        XCTAssertEqual(HealthKitDataSource.workoutType(for: .tennis), "other")
     }
 }

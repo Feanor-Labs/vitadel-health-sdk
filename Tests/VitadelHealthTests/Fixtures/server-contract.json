@@ -1,5 +1,5 @@
 {
-  "source": "apps/webapp/app/api/health/upload-apple-health-mobile/route.ts lines 46 to 125 (AppleHealthDailyMetricsUpload, AppleHealthSleepSessionUpload) plus AppleHealthDailyVitalsInput in lib/health-sync/apple-health-daily-vitals.ts. Types: string, number, boolean, string[], array.",
+  "source": "apps/webapp/app/api/health/upload-apple-health-mobile/route.ts lines 46 to 125 (AppleHealthDailyMetricsUpload, AppleHealthSleepSessionUpload) plus AppleHealthDailyVitalsInput in lib/health-sync/apple-health-daily-vitals.ts. Types: string, number, boolean, string[], array. Workouts: AppleHealthWorkoutUpload in the same file, plus the optional type the final Phase 3 spec adds. The package sends only the keys listed under workouts: it never sends routes, splits, laps or series.",
   "body": {
     "workouts": "array",
     "dailyMetrics": "array",
@@ -37,8 +37,12 @@
     "weightKg": "number",
     "bodyFatPct": "number"
   },
-  "dailyMetricsRequired": ["dateLocal"],
-  "dailyMetricsNeverSent": ["sleepScore"],
+  "dailyMetricsRequired": [
+    "dateLocal"
+  ],
+  "dailyMetricsNeverSent": [
+    "sleepScore"
+  ],
   "sleepSessions": {
     "sessionId": "string",
     "dateLocal": "string",
@@ -54,5 +58,26 @@
     "efficiency": "number",
     "isNap": "boolean"
   },
-  "sleepSessionsRequired": ["startTimeUtc", "endTimeUtc"]
+  "sleepSessionsRequired": [
+    "startTimeUtc",
+    "endTimeUtc"
+  ],
+  "workouts": {
+    "activityId": "string",
+    "type": "string",
+    "startTimeUtc": "string",
+    "timezone": "string",
+    "durationSec": "number",
+    "elapsedTimeSec": "number",
+    "distanceM": "number",
+    "calories": "number",
+    "avgHr": "number",
+    "maxHr": "number",
+    "isIndoor": "boolean"
+  },
+  "workoutsRequired": [
+    "activityId",
+    "startTimeUtc",
+    "durationSec"
+  ]
 }

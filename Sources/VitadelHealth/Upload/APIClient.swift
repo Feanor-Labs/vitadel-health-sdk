@@ -1,12 +1,16 @@
 import Foundation
 
-/// The three calls the package makes to Vitadel. Each one throws `VitadelHealthError`:
+/// The calls the package makes to Vitadel. Each one throws `VitadelHealthError`:
 /// 401 is `.tokenExpired`, 402 is `.planFull`, a lost connection is `.noNetwork`, and any
 /// other refusal is `.serverRefused` with the server's `code`.
 struct APIClient: Sendable {
-    struct TokenGrant: Equatable, Sendable {
-        let token: String
-        let expiresAt: Date
+    /// What `POST /api/sdk/token/refresh` answers.
+    struct Grant: Equatable, Sendable {
+        let accessToken: String
+        let refreshToken: String
+        let accessExpiresAt: Date
+        let refreshExpiresAt: Date
+        let externalUserId: String?
     }
 
     let session: URLSession
@@ -14,41 +18,60 @@ struct APIClient: Sendable {
 
     // MARK: - Calls
 
-    /// `POST /api/v1/sdk/apple-health`
-    func uploadAppleHealth(body: Data, token: String) async throws {
-        _ = try await send("POST", "/api/v1/sdk/apple-health", token: token, body: body)
+    /// `POST /api/sdk/health/apple-health`, with the access token.
+    func uploadAppleHealth(body: Data, accessToken: String) async throws {
+        _ = try await send("POST", "/api/sdk/health/apple-health", bearer: accessToken, body: body)
     }
 
-    /// `POST /api/v1/sdk/token/refresh`
-    func refresh(token: String) async throws -> TokenGrant {
-        let data = try await send("POST", "/api/v1/sdk/token/refresh", token: token, body: nil)
+    /// `POST /api/sdk/token/refresh`. Trades a refresh token for a new pair. The old refresh
+    /// token stops working, so the caller must store the answer before it does anything else.
+    func exchange(refreshToken: String) async throws -> Grant {
+        let request = try JSONSerialization.data(withJSONObject: [
+            "refreshToken": refreshToken,
+            "accessTtlMinutes": 1_440,
+            "refreshTtlDays": 180,
+        ])
+        let data = try await send("POST", "/api/sdk/token/refresh", bearer: nil, body: request)
         struct Response: Decodable {
-            let token: String
-            let expiresAt: String
+            struct Token: Decodable {
+                let accessToken: String
+                let refreshToken: String
+                let accessExpiresAt: String
+                let refreshExpiresAt: String
+            }
+            struct Subject: Decodable { let externalUserId: String? }
+            let token: Token
+            let subject: Subject?
         }
         guard let response = try? JSONDecoder().decode(Response.self, from: data),
-              let expiresAt = Self.parseDate(response.expiresAt) else {
-            throw VitadelHealthError.unexpected("The token refresh answer was not in the documented shape.")
+              let access = Self.parseDate(response.token.accessExpiresAt),
+              let refresh = Self.parseDate(response.token.refreshExpiresAt) else {
+            throw VitadelHealthError.unexpected("The token answer was not in the documented shape.")
         }
-        return TokenGrant(token: response.token, expiresAt: expiresAt)
+        return Grant(
+            accessToken: response.token.accessToken,
+            refreshToken: response.token.refreshToken,
+            accessExpiresAt: access,
+            refreshExpiresAt: refresh,
+            externalUserId: response.subject?.externalUserId
+        )
     }
 
-    /// `DELETE /api/v1/sdk/session`
-    func deleteSession(token: String) async throws {
-        _ = try await send("DELETE", "/api/v1/sdk/session", token: token, body: nil)
+    /// `POST /api/sdk/token/revoke`. Ends the session.
+    func revoke(refreshToken: String) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["refreshToken": refreshToken])
+        _ = try await send("POST", "/api/sdk/token/revoke", bearer: nil, body: body)
     }
 
     // MARK: - Request
 
-    private func send(_ method: String, _ path: String, token: String, body: Data?) async throws -> Data {
+    private func send(_ method: String, _ path: String, bearer: String?, body: Data) async throws -> Data {
         var request = URLRequest(url: baseURL().appendingPathComponent(path))
         request.httpMethod = method
         request.timeoutInterval = 60
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        if let body {
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = body
-        }
+        if let bearer { request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization") }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
 
         let data: Data
         let response: URLResponse

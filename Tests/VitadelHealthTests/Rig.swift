@@ -31,14 +31,16 @@ final class Rig: @unchecked Sendable {
 
     init(
         root: URL = makeTemporaryDirectory(),
-        token: StoredToken? = StoredToken(token: "tok", expiresAt: Date(timeIntervalSince1970: 1_773_316_800 + 20 * 86_400)),
-        now: Date = TestCalendar.losAngeles.moment(2026, 3, 12, 15)
+        token: StoredSession? = Rig.session(),
+        now: Date = Rig.defaultNow
     ) {
         self.root = root
         clock = Box(now)
         tokenStore = MemoryTokenStore(token)
-        queue = UploadQueue(directory: root.appendingPathComponent("Queue"))
-        state = StateStore(directory: root.appendingPathComponent("State"))
+        let queue = UploadQueue(directory: root.appendingPathComponent("Queue"))
+        let state = StateStore(directory: root.appendingPathComponent("State"))
+        self.queue = queue
+        self.state = state
         let client = APIClient(session: StubNetwork.shared.session(), baseURL: { Rig.baseURL })
         let clock = self.clock
         let replacement = self.replacement
@@ -51,6 +53,10 @@ final class Rig: @unchecked Sendable {
                     callbackCalls.mutate { $0 += 1 }
                     return replacement.value
                 }
+            },
+            userChanged: {
+                queue.purge()
+                state.purge()
             },
             now: { clock.value },
             log: { _ in }
@@ -68,6 +74,21 @@ final class Rig: @unchecked Sendable {
         source.fillEveryDay = [.steps: 1_000]
     }
 
+    /// A session whose access token has `accessLeft` seconds at the rig's default clock.
+    static func session(
+        access: String = "access", refresh: String = "refresh",
+        accessLeft: TimeInterval = 12 * 3600, user: String? = "u_1"
+    ) -> StoredSession {
+        StoredSession(
+            accessToken: access, refreshToken: refresh,
+            accessExpiresAt: Rig.defaultNow.addingTimeInterval(accessLeft),
+            refreshExpiresAt: Rig.defaultNow.addingTimeInterval(100 * 86_400),
+            externalUserId: user
+        )
+    }
+
+    static let defaultNow = TestCalendar.losAngeles.moment(2026, 3, 12, 15)
+
     deinit { try? FileManager.default.removeItem(at: root) }
 
     /// Skips the 90-day backfill, so a test sends one small request.
@@ -82,7 +103,7 @@ final class Rig: @unchecked Sendable {
     }
 
     func uploads() -> [StubNetwork.Recorded] {
-        network.requests.filter { $0.path == "/api/v1/sdk/apple-health" }
+        network.requests.filter { $0.path == Path.upload }
     }
 }
 

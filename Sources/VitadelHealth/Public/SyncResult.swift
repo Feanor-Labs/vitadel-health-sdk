@@ -6,6 +6,8 @@ public struct SyncResult: Equatable, Sendable {
     public let days: Int
     /// Sleep sessions read and sent in this sync.
     public let sleepSessions: Int
+    /// Workouts read and sent in this sync.
+    public let workouts: Int
     /// Requests the server accepted in this sync, including older ones taken from the queue.
     public let uploads: Int
     /// Requests still waiting in the queue.

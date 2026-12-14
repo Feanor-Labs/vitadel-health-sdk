@@ -9,9 +9,11 @@ import os
 public final class VitadelHealth: Sendable {
     public static let shared = VitadelHealth()
 
-    /// Called when the token has expired or the server refused it. Return a new token from your
-    /// server, or nil when you have none. Nil makes the call that needed a token throw
-    /// `VitadelHealthError.tokenExpired`; the queued data stays and goes out after a new token arrives.
+    /// Set this. It is how a lost session comes back. The package calls it when Vitadel no longer knows
+    /// the session (a refresh was refused, or the app went unused for 180 days). Return a new token
+    /// from your server, the same kind you give to `connect(token:)`, or nil if you have none. Nil makes
+    /// the call that needed a session throw `VitadelHealthError.tokenExpired`; queued data stays and
+    /// goes out once a new token arrives.
     public var onTokenExpired: (@Sendable () async -> String?)? {
         get { settings.withLock { $0.onTokenExpired } }
         set { settings.withLock { $0.onTokenExpired = newValue } }
@@ -41,10 +43,14 @@ public final class VitadelHealth: Sendable {
         }
     }
 
-    /// Stores the token your server got from Vitadel and links this device to the user.
-    /// Throws `.tokenExpired` if Vitadel refuses the token. Call it once after sign-in, not at every launch.
+    /// Trades the token your server got from Vitadel for a session and links this device to the user.
+    /// The token is used once. Throws `.tokenExpired` if Vitadel refuses it and `.noNetwork` if it cannot be
+    /// reached; either way nothing is stored. Call it once after sign-in, not at every launch. If the token
+    /// is for a different person than the one connected before, the first person's queue and sync state go.
     public func connect(token: String) async throws {
-        try await tokens.connect(token: token)
+        // Another person's session clears the first person's files, so nothing may read while it does.
+        await engine.cancelAndWait()
+        try await tokens.connect(refreshToken: token)
         restartBackgroundDeliveryIfRequested()
     }
 
@@ -137,6 +143,12 @@ public final class VitadelHealth: Sendable {
             store: tokenStore,
             client: client,
             renewCallback: { settings.withLock { $0.onTokenExpired } },
+            userChanged: {
+                // A session for another person: the first person's data must not reach the second.
+                queue.purge()
+                stateStore.purge()
+                anchors.purge()
+            },
             log: log
         )
         let engine = SyncEngine(
@@ -153,7 +165,7 @@ public final class VitadelHealth: Sendable {
         self.stateStore = stateStore
         self.anchors = anchors
         self.source = source
-        self.background = BackgroundDelivery(store: store, engine: engine, log: log)
+        self.background = BackgroundDelivery(store: store, coordinator: WakeCoordinator(engine: engine), log: log)
     }
 
     /// Observer queries need a connected package and an asked permission. Asking happens later

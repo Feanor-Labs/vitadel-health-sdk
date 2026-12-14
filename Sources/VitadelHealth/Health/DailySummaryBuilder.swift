@@ -237,15 +237,9 @@ struct DailySummaryBuilder: Sendable {
         now: Date
     ) async throws -> [DailyMetricsUpload] {
         precondition(newestOffset <= oldestOffset)
-        guard
-            let oldest = calendar.date(byAdding: .day, value: -oldestOffset, to: now),
-            let newest = calendar.date(byAdding: .day, value: -newestOffset, to: now)
-        else { return [] }
-
-        let rangeStart = calendar.startOfDay(for: oldest)
-        let rangeEnd = newestOffset == 0
-            ? now
-            : calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: newest)) ?? newest
+        guard let range = span(newestOffset: newestOffset, oldestOffset: oldestOffset, now: now) else { return [] }
+        let rangeStart = range.start
+        let rangeEnd = range.end
 
         async let steps = totals(.steps, from: rangeStart, to: rangeEnd)
         async let activeEnergy = totals(.activeEnergy, from: rangeStart, to: rangeEnd)
@@ -344,6 +338,50 @@ struct DailySummaryBuilder: Sendable {
                 isNap: session.isNap
             )
         }
+    }
+
+    // MARK: - Workouts
+
+    /// The workouts that start from `start` up to `end`, in the upload's shape. A workout carries
+    /// its own time zone when Health recorded one, and the device's otherwise.
+    func workoutUploads(from start: Date, to end: Date) async -> [WorkoutUpload] {
+        guard kinds.contains(.workouts) else { return [] }
+        let samples: [WorkoutSample]
+        do {
+            samples = try await source.workouts(from: start, to: end)
+        } catch {
+            log("Workout read failed: \(error)")
+            return []
+        }
+        return samples.sorted { $0.start < $1.start }.map { sample in
+            WorkoutUpload(
+                activityId: sample.id,
+                type: sample.type,
+                startTimeUtc: sample.start.vitadelISO8601,
+                timezone: sample.timeZoneIdentifier ?? timezone,
+                durationSec: Int(sample.duration.rounded()),
+                elapsedTimeSec: Int(sample.end.timeIntervalSince(sample.start).rounded()),
+                distanceM: sample.distanceMeters.flatMap { $0 > 0 ? $0 : nil },
+                calories: sample.activeEnergyKcal.flatMap { $0 > 0 ? $0 : nil },
+                avgHr: sample.averageHeartRate.flatMap { $0 > 0 ? Int($0.rounded()) : nil },
+                maxHr: sample.maximumHeartRate.flatMap { $0 > 0 ? Int($0.rounded()) : nil },
+                isIndoor: sample.isIndoor
+            )
+        }
+    }
+
+    /// The span a request covers: from the start of its oldest day to its end. A request that
+    /// holds today ends now. An older one ends at midnight after its newest day.
+    func span(newestOffset: Int, oldestOffset: Int, now: Date) -> DateInterval? {
+        guard
+            let oldest = calendar.date(byAdding: .day, value: -oldestOffset, to: now),
+            let newest = calendar.date(byAdding: .day, value: -newestOffset, to: now)
+        else { return nil }
+        let start = calendar.startOfDay(for: oldest)
+        let end = newestOffset == 0
+            ? now
+            : calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: newest)) ?? newest
+        return DateInterval(start: start, end: max(start, end))
     }
 
     // MARK: - Pieces

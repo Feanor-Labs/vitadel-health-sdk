@@ -12,6 +12,22 @@ struct VitalSample: Equatable, Sendable {
     let value: Double
 }
 
+/// A workout in plain values. `type` is already one of the upload's names.
+struct WorkoutSample: Equatable, Sendable {
+    let id: String
+    let type: String
+    let start: Date
+    let end: Date
+    let duration: TimeInterval
+    let distanceMeters: Double?
+    let activeEnergyKcal: Double?
+    let averageHeartRate: Double?
+    let maximumHeartRate: Double?
+    let isIndoor: Bool?
+    /// The time zone the workout was recorded in, when Health says.
+    let timeZoneIdentifier: String?
+}
+
 enum CumulativeMetric: Sendable, CaseIterable {
     case steps, activeEnergy, exerciseMinutes
 }
@@ -24,7 +40,7 @@ enum VitalMetric: Sendable, CaseIterable {
 
 /// The types background delivery watches. This is the list in the iPhone app.
 enum ObservedType: Sendable, CaseIterable {
-    case sleep, heartRateVariability, restingHeartRate, activeEnergy, steps, exerciseMinutes
+    case sleep, heartRateVariability, restingHeartRate, activeEnergy, steps, exerciseMinutes, workouts
 
     var kind: HealthDataKind {
         switch self {
@@ -34,6 +50,7 @@ enum ObservedType: Sendable, CaseIterable {
         case .activeEnergy: return .activeEnergy
         case .steps: return .steps
         case .exerciseMinutes: return .exerciseMinutes
+        case .workouts: return .workouts
         }
     }
 }
@@ -56,6 +73,8 @@ protocol HealthDataSource: Sendable {
     func latestVO2Max(before end: Date) async throws -> Double?
     /// Daily sums of a cumulative type, one bucket for each day that has samples.
     func dailySums(_ metric: CumulativeMetric, from start: Date, to end: Date) async -> [DailyValue]
+    /// Workouts that start inside the range.
+    func workouts(from start: Date, to end: Date) async throws -> [WorkoutSample]
     /// Samples of a vital that overlap the range.
     func vitalSamples(_ metric: VitalMetric, from start: Date, to end: Date) async -> [VitalSample]
 

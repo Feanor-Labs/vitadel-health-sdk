@@ -18,6 +18,9 @@ public enum HealthDataKind: String, CaseIterable, Sendable, Codable {
     case sleepingWristTemperature
     case bodyWeight
     case bodyFat
+    /// Workouts, with duration, distance, energy and average and maximum heart rate.
+    /// Reads heart rate, active energy and distance too, only to measure the workouts.
+    case workouts
 }
 
 extension Set where Element == HealthDataKind {

@@ -98,15 +98,23 @@ actor SyncEngine {
         let current = state.state
         let syncStart = now()
         let calendar = calendar()
-        let daysBack = SyncWindowPolicy.daysBack(
-            now: syncStart,
-            syncedThrough: current.syncedThrough,
-            earliestChangedAt: current.pendingChange?.earliestChangedAt
+        // Requests still waiting come from earlier reads. Read back to the oldest day among them, so
+        // the new requests replace them and the queue never holds more than one read.
+        let waiting = queue.entries()
+        let daysBack = max(
+            SyncWindowPolicy.daysBack(
+                now: syncStart,
+                syncedThrough: current.syncedThrough,
+                earliestChangedAt: current.pendingChange?.earliestChangedAt
+            ),
+            Self.daysBack(toReach: waiting, now: syncStart, calendar: calendar)
         )
+        let generation = await tokens.userGeneration
         let builder = DailySummaryBuilder(source: source, calendar: calendar, kinds: kinds, log: log)
 
         var days = 0
         var sleepSessions = 0
+        var workouts = 0
         for range in SyncWindowPolicy.chunks(daysBack: daysBack).reversed() {
             try Task.checkCancellation()
             let body = try await buildBody(range, builder: builder, now: syncStart, calendar: calendar)
@@ -116,7 +124,11 @@ actor SyncEngine {
             }
             days += body.dailyMetrics.count
             sleepSessions += body.sleepSessions.count
+            workouts += body.workouts.count
         }
+
+        // The new requests are on disk. The ones they replace can go.
+        for entry in waiting { queue.remove(entry) }
 
         // The queue holds the data now, so the read counts as done even if sending fails.
         try wrapStorage {
@@ -124,8 +136,8 @@ actor SyncEngine {
             if let pending = current.pendingChange { try state.clearPendingChange(pending) }
         }
 
-        let uploads = try await sendQueue()
-        return SyncResult(days: days, sleepSessions: sleepSessions, uploads: uploads, pendingUploads: queue.count)
+        let uploads = try await sendQueue(userGeneration: generation)
+        return SyncResult(days: days, sleepSessions: sleepSessions, workouts: workouts, uploads: uploads, pendingUploads: queue.count)
     }
 
     private func buildBody(
@@ -140,7 +152,11 @@ actor SyncEngine {
             let newest = calendar.date(byAdding: .day, value: -range.lowerBound, to: now)
         else { return UploadBody(dailyMetrics: [], sleepSessions: []) }
         let sessions = await builder.sleepSessionUploads(from: oldest, to: newest)
-        return UploadBody(dailyMetrics: rows, sleepSessions: sessions)
+        var workouts: [WorkoutUpload] = []
+        if let span = builder.span(newestOffset: range.lowerBound, oldestOffset: range.upperBound, now: now) {
+            workouts = await builder.workoutUploads(from: span.start, to: span.end)
+        }
+        return UploadBody(workouts: workouts, dailyMetrics: rows, sleepSessions: sessions)
     }
 
     private func windowKey(
@@ -157,7 +173,7 @@ actor SyncEngine {
     /// Sends the queue, oldest first. An entry leaves the queue when the server accepts it.
     /// The server refuses some bodies for good (400, 413, 422): those leave too, because
     /// sending them again cannot work.
-    private func sendQueue() async throws -> Int {
+    private func sendQueue(userGeneration: Int) async throws -> Int {
         var accepted = 0
         for entry in queue.entries() {
             try Task.checkCancellation()
@@ -166,7 +182,7 @@ actor SyncEngine {
                 continue
             }
             do {
-                try await send(body)
+                try await send(body, userGeneration: userGeneration)
             } catch let error as VitadelHealthError {
                 if case .serverRefused(let status, _) = error, [400, 413, 422].contains(status) {
                     queue.remove(entry)
@@ -180,14 +196,36 @@ actor SyncEngine {
         return accepted
     }
 
-    private func send(_ body: Data) async throws {
-        let token = try await tokens.validToken()
+    private func send(_ body: Data, userGeneration: Int) async throws {
+        var token = try await tokens.validToken()
+        try await requireSameUser(userGeneration)
         do {
-            try await client.uploadAppleHealth(body: body, token: token)
+            try await client.uploadAppleHealth(body: body, accessToken: token)
         } catch VitadelHealthError.tokenExpired {
-            let replacement = try await tokens.replacement(for: token)
-            try await client.uploadAppleHealth(body: body, token: replacement)
+            token = try await tokens.replacement(for: token)
+            try await requireSameUser(userGeneration)
+            try await client.uploadAppleHealth(body: body, accessToken: token)
         }
+    }
+
+    /// A new session for another person cleared the files while this sync ran. Stop: the
+    /// data in hand belongs to the first person's window. The next sync reads 90 days.
+    private func requireSameUser(_ generation: Int) async throws {
+        if await tokens.userGeneration != generation {
+            throw VitadelHealthError.unexpected("The signed-in person changed during the sync. Sync again.")
+        }
+    }
+
+    /// How many days back reach the oldest day a waiting request covers. At most 90.
+    static func daysBack(toReach waiting: [UploadQueue.Entry], now: Date, calendar: Calendar) -> Int {
+        let oldest = waiting.compactMap { entry -> Date? in
+            let parts = entry.windowKey.prefix(10).split(separator: "-").compactMap { Int($0) }
+            guard parts.count == 3 else { return nil }
+            return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+        }.min()
+        guard let oldest else { return 0 }
+        let days = calendar.dateComponents([.day], from: oldest, to: calendar.startOfDay(for: now)).day ?? 0
+        return min(SyncWindowPolicy.maximumDays, max(0, days))
     }
 
     @discardableResult

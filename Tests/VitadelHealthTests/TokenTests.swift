@@ -1,144 +1,180 @@
 import XCTest
 @testable import VitadelHealth
 
-/// The token paths: connect, refresh under a week, expiry, refusal, disconnect.
+/// The session paths: connect, refresh under an hour, refusal, a lost session, a user switch, sign-out.
+private func fresh(_ access: String = "access2", refresh: String = "refresh2", user: String? = "u_1") -> Data {
+    Reply.tokens(access: access, refresh: refresh, accessExpiresAt: Rig.defaultNow.addingTimeInterval(24 * 3_600), user: user)
+}
+
 final class TokenTests: XCTestCase {
-    private let now = Date(timeIntervalSince1970: 1_773_342_000)
-    private let day: TimeInterval = 86_400
+    private let now = Rig.defaultNow
+    private let hour: TimeInterval = 3_600
 
-    private func rig(expiresIn seconds: TimeInterval?, token: String = "tok") -> Rig {
-        Rig(token: StoredToken(token: token, expiresAt: seconds.map { Date(timeIntervalSince1970: 1_773_342_000 + $0) }), now: now)
-    }
-
-    func testATokenWithMoreThanAWeekLeftIsUsedAsIs() async throws {
-        let rig = rig(expiresIn: 8 * day)
+    func testAnAccessTokenWithMoreThanAnHourLeftIsUsedAsIs() async throws {
+        let rig = Rig(token: Rig.session(accessLeft: 2 * hour))
         rig.network.reset(nil)
         let token = try await rig.tokens.validToken()
-        XCTAssertEqual(token, "tok")
+        XCTAssertEqual(token, "access")
         XCTAssertTrue(rig.network.requests.isEmpty)
     }
 
-    func testATokenWithUnderAWeekLeftIsRefreshedFirst() async throws {
-        let rig = rig(expiresIn: 3 * day)
-        let newExpiry = now.addingTimeInterval(30 * day)
-        rig.network.reset { _ in (200, Reply.token("renewed", expiresAt: newExpiry)) }
+    func testAnAccessTokenWithUnderAnHourLeftIsRefreshedAndTheNewPairIsStored() async throws {
+        let rig = Rig(token: Rig.session(accessLeft: 30 * 60))
+        rig.network.reset { _ in (200, fresh()) }
 
         let token = try await rig.tokens.validToken()
 
-        XCTAssertEqual(token, "renewed")
-        XCTAssertEqual(rig.network.requests.map(\.path), ["/api/v1/sdk/token/refresh"])
-        XCTAssertEqual(rig.network.requests.first?.authorization, "Bearer tok")
-        XCTAssertEqual(rig.tokenStore.load()?.token, "renewed")
-        XCTAssertEqual(try XCTUnwrap(rig.tokenStore.load()?.expiresAt).timeIntervalSince1970, newExpiry.timeIntervalSince1970, accuracy: 0.01)
+        XCTAssertEqual(token, "access2")
+        XCTAssertEqual(rig.network.requests.map(\.path), [Path.refresh])
+        XCTAssertNil(rig.network.requests.first?.authorization)
+        let stored = try XCTUnwrap(rig.tokenStore.load())
+        XCTAssertEqual(stored.refreshToken, "refresh2")
+        XCTAssertEqual(stored.accessExpiresAt.timeIntervalSince1970, now.addingTimeInterval(24 * hour).timeIntervalSince1970, accuracy: 0.01)
+        XCTAssertEqual(stored.externalUserId, "u_1")
     }
 
-    func testAFailedRefreshDoesNotBlockATokenThatStillLives() async throws {
-        let rig = rig(expiresIn: 3 * day)
+    func testAFailedRefreshDoesNotBlockAnAccessTokenThatStillLives() async throws {
+        let rig = Rig(token: Rig.session(accessLeft: 30 * 60))
         rig.network.reset { _ in (503, Data()) }
-        let token = try await rig.tokens.validToken()
-        XCTAssertEqual(token, "tok")
+        let first = try await rig.tokens.validToken()
+        XCTAssertEqual(first, "access")
         rig.network.reset { _ in throw urlError(.notConnectedToInternet) }
-        let offline = try await rig.tokens.validToken()
-        XCTAssertEqual(offline, "tok")
+        let second = try await rig.tokens.validToken()
+        XCTAssertEqual(second, "access")
     }
 
-    func testAnExpiredTokenAsksTheAppAndNeverTriesTheServerWithTheDeadOne() async throws {
-        let rig = rig(expiresIn: -60)
-        rig.replacement.value = "fresh"
-        rig.network.reset { _ in (200, Reply.token("fresh", expiresAt: Date(timeIntervalSince1970: 1_800_000_000))) }
+    func testAnExpiredAccessTokenWithNoNetworkThrowsNoNetwork() async {
+        let rig = Rig(token: Rig.session(accessLeft: -60))
+        rig.network.reset { _ in throw urlError(.notConnectedToInternet) }
+        do {
+            _ = try await rig.tokens.validToken()
+            XCTFail("expected noNetwork")
+        } catch {
+            XCTAssertEqual(error as? VitadelHealthError, .noNetwork)
+        }
+        XCTAssertEqual(rig.callbackCalls.value, 0)
+    }
+
+    func testARefusedRefreshTokenAsksTheAppForANewOne() async throws {
+        let rig = Rig(token: Rig.session(accessLeft: -60))
+        rig.replacement.value = "minted"
+        rig.network.reset { request in
+            let sent = (try? JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["refreshToken"] as? String
+            return sent == "refresh" ? (401, Reply.error("refresh_token_expired")) : (200, fresh("access9", refresh: "refresh9"))
+        }
 
         let token = try await rig.tokens.validToken()
 
-        XCTAssertEqual(token, "fresh")
+        XCTAssertEqual(token, "access9")
         XCTAssertEqual(rig.callbackCalls.value, 1)
-        XCTAssertEqual(rig.network.requests.map(\.authorization), ["Bearer fresh"])
+        XCTAssertEqual(rig.tokenStore.load()?.refreshToken, "refresh9")
     }
 
-    func testAnExpiredTokenWithNoNewOneThrowsTokenExpired() async {
-        let rig = rig(expiresIn: -60)
+    func testNoNewTokenThrowsTokenExpiredAndKeepsTheStoredSession() async {
+        let rig = Rig(token: Rig.session(accessLeft: -60))
         rig.replacement.value = nil
-        rig.network.reset(nil)
+        rig.network.reset { _ in (401, Reply.error("invalid_refresh_token")) }
         do {
             _ = try await rig.tokens.validToken()
             XCTFail("expected tokenExpired")
         } catch {
             XCTAssertEqual(error as? VitadelHealthError, .tokenExpired)
         }
-        XCTAssertTrue(rig.network.requests.isEmpty)
+        XCTAssertTrue(rig.tokens.isConnected)
     }
 
-    func testTwoCallsAtOnceAskTheAppOnce() async throws {
-        let rig = rig(expiresIn: -60)
-        rig.replacement.value = "fresh"
-        rig.network.reset { _ in (200, Reply.token("fresh", expiresAt: Date(timeIntervalSince1970: 1_800_000_000))) }
+    func testTwoCallsAtOnceRefreshOnce() async throws {
+        let rig = Rig(token: Rig.session(accessLeft: -60))
+        rig.network.reset { _ in (200, fresh()) }
         async let first = rig.tokens.validToken()
         async let second = rig.tokens.validToken()
         let tokens = try await [first, second]
-        XCTAssertEqual(tokens, ["fresh", "fresh"])
-        XCTAssertEqual(rig.callbackCalls.value, 1)
+        XCTAssertEqual(tokens, ["access2", "access2"])
+        XCTAssertEqual(rig.network.requests.count, 1)
     }
 
     // MARK: - Connect and disconnect
 
-    func testConnectStoresTheTokenAndLearnsWhenItExpires() async throws {
-        let rig = Rig(token: nil, now: now)
-        let expiry = now.addingTimeInterval(30 * day)
-        rig.network.reset { _ in (200, Reply.token("from-server", expiresAt: expiry)) }
+    func testConnectTradesTheTokenAndStoresBothTokensAndTheUser() async throws {
+        let rig = Rig(token: nil)
+        rig.network.reset { _ in (200, fresh("a1", refresh: "r1", user: "u_77")) }
 
-        try await rig.tokens.connect(token: "minted")
+        try await rig.tokens.connect(refreshToken: "minted")
 
-        XCTAssertTrue(rig.tokens.isConnected)
-        XCTAssertEqual(rig.network.requests.first?.authorization, "Bearer minted")
-        XCTAssertEqual(rig.tokenStore.load()?.token, "from-server")
-        XCTAssertNotNil(rig.tokenStore.load()?.expiresAt)
+        XCTAssertEqual(rig.network.requests.map(\.path), [Path.refresh])
+        XCTAssertNil(rig.network.requests.first?.authorization)
+        let stored = try XCTUnwrap(rig.tokenStore.load())
+        XCTAssertEqual([stored.accessToken, stored.refreshToken, stored.externalUserId], ["a1", "r1", "u_77"])
     }
 
-    func testConnectKeepsTheTokenWhenOffline() async throws {
-        let rig = Rig(token: nil, now: now)
-        rig.network.reset { _ in throw urlError(.notConnectedToInternet) }
-        try await rig.tokens.connect(token: "minted")
-        XCTAssertEqual(rig.tokenStore.load(), StoredToken(token: "minted", expiresAt: nil))
-
-        // The first call that needs a token then asks the server for the expiry.
-        rig.network.reset { _ in (200, Reply.token("later", expiresAt: Date(timeIntervalSince1970: 1_800_000_000))) }
-        let token = try await rig.tokens.validToken()
-        XCTAssertEqual(token, "later")
-    }
-
-    func testConnectRefusesATokenTheServerRefuses() async {
-        let rig = Rig(token: nil, now: now)
-        rig.network.reset { _ in (401, Reply.error("invalid_token")) }
+    func testConnectStoresNothingWhenTheTokenIsRefusedOrTheNetworkIsDown() async {
+        let rig = Rig(token: nil)
+        rig.network.reset { _ in (401, Reply.error("invalid_refresh_token")) }
         do {
-            try await rig.tokens.connect(token: "bad")
+            try await rig.tokens.connect(refreshToken: "bad")
             XCTFail("expected tokenExpired")
         } catch {
             XCTAssertEqual(error as? VitadelHealthError, .tokenExpired)
         }
+        rig.network.reset { _ in throw urlError(.notConnectedToInternet) }
+        do {
+            try await rig.tokens.connect(refreshToken: "good")
+            XCTFail("expected noNetwork")
+        } catch {
+            XCTAssertEqual(error as? VitadelHealthError, .noNetwork)
+        }
         XCTAssertFalse(rig.tokens.isConnected)
     }
 
-    func testDisconnectEndsTheServerSessionAndForgetsTheTokenEvenIfTheCallFails() async throws {
-        let rig = rig(expiresIn: 20 * day)
+    func testAnotherPersonsSessionClearsTheFirstPersonsFilesBeforeItIsStored() async throws {
+        let rig = Rig(token: Rig.session(accessLeft: -60, user: "u_1"))
+        try rig.markSyncedOneDayAgo()
+        try rig.queue.enqueue(Data("x".utf8), windowKey: "2026-03-01-to-2026-03-05")
+        rig.network.reset { _ in (200, fresh("a2", refresh: "r2", user: "u_2")) }
+
+        try await rig.tokens.connect(refreshToken: "minted")
+
+        XCTAssertEqual(rig.queue.count, 0)
+        XCTAssertNil(rig.state.state.syncedThrough)
+        XCTAssertEqual(rig.tokenStore.load()?.externalUserId, "u_2")
+    }
+
+    func testTheSamePersonKeepsTheirFiles() async throws {
+        let rig = Rig(token: Rig.session(accessLeft: -60, user: "u_1"))
+        try rig.markSyncedOneDayAgo()
+        try rig.queue.enqueue(Data("x".utf8), windowKey: "2026-03-01-to-2026-03-05")
+        rig.network.reset { _ in (200, fresh(user: "u_1")) }
+        try await rig.tokens.connect(refreshToken: "minted")
+        XCTAssertEqual(rig.queue.count, 1)
+        XCTAssertNotNil(rig.state.state.syncedThrough)
+    }
+
+    func testSignOutRevokesTheRefreshTokenAndForgetsTheSessionEvenIfTheCallFails() async throws {
+        let rig = Rig()
         rig.network.reset { _ in throw urlError(.notConnectedToInternet) }
         await rig.tokens.disconnect()
-        XCTAssertEqual(rig.network.requests.map { "\($0.method) \($0.path)" }, ["DELETE /api/v1/sdk/session"])
-        XCTAssertEqual(rig.network.requests.first?.authorization, "Bearer tok")
+        let request = try XCTUnwrap(rig.network.requests.first)
+        XCTAssertEqual(rig.network.requests.count, 1)
+        XCTAssertEqual(request.path, Path.revoke)
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: request.body) as? [String: Any])?["refreshToken"] as? String, "refresh")
         XCTAssertFalse(rig.tokens.isConnected)
     }
 
-    func testKeychainKeepsAndForgetsTheToken() throws {
+    func testKeychainKeepsAndForgetsTheSession() throws {
         let store = KeychainTokenStore(service: "com.vitadel.health.tests.\(UUID().uuidString)")
         defer { store.clear() }
         XCTAssertNil(store.load())
-        let token = StoredToken(token: "abc", expiresAt: Date(timeIntervalSince1970: 1_800_000_000))
+        let session = Rig.session()
         do {
-            try store.save(token)
+            try store.save(session)
         } catch VitadelHealthError.unexpected(let message) where message.contains("-34018") {
             // A test bundle with no host app has no Keychain entitlement. An app does.
             throw XCTSkip("The Keychain needs an app host: \(message)")
         }
-        try store.save(StoredToken(token: "abc2", expiresAt: nil))
-        XCTAssertEqual(store.load(), StoredToken(token: "abc2", expiresAt: nil))
+        var next = session
+        next.refreshToken = "other"
+        try store.save(next)
+        XCTAssertEqual(store.load(), next)
         store.clear()
         XCTAssertNil(store.load())
     }
