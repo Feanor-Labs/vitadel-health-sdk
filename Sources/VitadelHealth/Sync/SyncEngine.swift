@@ -183,10 +183,10 @@ actor SyncEngine {
     private func send(_ body: Data) async throws {
         let token = try await tokens.validToken()
         do {
-            _ = try await client.uploadAppleHealth(body: body, token: token)
+            try await client.uploadAppleHealth(body: body, token: token)
         } catch VitadelHealthError.tokenExpired {
             let replacement = try await tokens.replacement(for: token)
-            _ = try await client.uploadAppleHealth(body: body, token: replacement)
+            try await client.uploadAppleHealth(body: body, token: replacement)
         }
     }
 

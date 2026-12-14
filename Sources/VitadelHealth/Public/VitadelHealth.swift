@@ -67,7 +67,7 @@ public final class VitadelHealth: Sendable {
 
     /// Wakes the app when Health data changes and sends it. Call it at every launch,
     /// in `application(_:didFinishLaunchingWithOptions:)` or the app's `init`.
-    /// Does nothing until the package is connected and the Health permission has been asked.
+    /// Does nothing until the package is connected. Connecting and asking for access start it.
     public func enableBackgroundDelivery() {
         settings.withLock { $0.backgroundDeliveryRequested = true }
         restartBackgroundDeliveryIfRequested()
@@ -153,7 +153,7 @@ public final class VitadelHealth: Sendable {
         self.stateStore = stateStore
         self.anchors = anchors
         self.source = source
-        self.background = BackgroundDelivery(store: store, engine: engine)
+        self.background = BackgroundDelivery(store: store, engine: engine, log: log)
     }
 
     /// Observer queries need a connected package and an asked permission. Asking happens later

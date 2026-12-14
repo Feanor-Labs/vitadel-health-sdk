@@ -12,6 +12,7 @@ actor BackgroundDelivery {
     private let engine: SyncEngine
     private let debounce: UInt64
     private let retry: UInt64
+    private let log: @Sendable (String) -> Void
     private var queries: [HKObserverQuery] = []
     private var registered: [HKSampleType] = []
     private var uploadTask: Task<Void, Never>?
@@ -20,8 +21,10 @@ actor BackgroundDelivery {
         store: HKHealthStore,
         engine: SyncEngine,
         debounce: UInt64 = BackgroundDelivery.debounce,
-        retry: UInt64 = BackgroundDelivery.retry
+        retry: UInt64 = BackgroundDelivery.retry,
+        log: @escaping @Sendable (String) -> Void = { _ in }
     ) {
+        self.log = log
         self.store = store
         self.engine = engine
         self.debounce = debounce
@@ -31,7 +34,8 @@ actor BackgroundDelivery {
     /// Registers an observer query for each type and turns on background delivery for it.
     /// Run at every launch: observer queries do not outlive the process.
     func start(kinds: Set<HealthDataKind>) {
-        stop()
+        stopQueries()
+        let log = self.log
         for type in ObservedType.allCases where kinds.contains(type.kind) {
             guard let sampleType = HealthKitDataSource.sampleType(for: type) else { continue }
             let query = HKObserverQuery(sampleType: sampleType, predicate: nil) { [weak self] _, completion, error in
@@ -48,21 +52,28 @@ actor BackgroundDelivery {
             }
             store.execute(query)
             queries.append(query)
-            store.enableBackgroundDelivery(for: sampleType, frequency: .immediate) { _, _ in }
-            registered.append(sampleType)
+            store.enableBackgroundDelivery(for: sampleType, frequency: .immediate) { _, error in
+                // Without the HealthKit background-delivery entitlement this fails here and nowhere else.
+                if let error { log("Background delivery was refused for \(sampleType.identifier): \(error)") }
+            }
+            if !registered.contains(sampleType) { registered.append(sampleType) }
         }
         scheduleUpload(after: 0)
     }
 
     func stop() {
-        for query in queries { store.stop(query) }
+        stopQueries()
         for sampleType in registered {
             store.disableBackgroundDelivery(for: sampleType) { _, _ in }
         }
-        queries.removeAll()
         registered.removeAll()
         uploadTask?.cancel()
         uploadTask = nil
+    }
+
+    private func stopQueries() {
+        for query in queries { store.stop(query) }
+        queries.removeAll()
     }
 
     private func handleChange(_ type: ObservedType) async {

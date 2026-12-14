@@ -85,16 +85,6 @@ struct UploadBody: Encodable, Equatable {
     }
 }
 
-/// `200 { accepted: { workouts, days, sleepSessions } }`
-struct UploadAccepted: Decodable, Equatable {
-    struct Counts: Decodable, Equatable {
-        var workouts: Int?
-        var days: Int?
-        var sleepSessions: Int?
-    }
-    var accepted: Counts?
-}
-
 extension Date {
     /// The format the iPhone app sends: UTC, with fractional seconds.
     var vitadelISO8601: String {

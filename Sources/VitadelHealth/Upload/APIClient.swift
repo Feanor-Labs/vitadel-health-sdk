@@ -15,9 +15,8 @@ struct APIClient: Sendable {
     // MARK: - Calls
 
     /// `POST /api/v1/sdk/apple-health`
-    func uploadAppleHealth(body: Data, token: String) async throws -> UploadAccepted? {
-        let data = try await send("POST", "/api/v1/sdk/apple-health", token: token, body: body)
-        return try? JSONDecoder().decode(UploadAccepted.self, from: data)
+    func uploadAppleHealth(body: Data, token: String) async throws {
+        _ = try await send("POST", "/api/v1/sdk/apple-health", token: token, body: body)
     }
 
     /// `POST /api/v1/sdk/token/refresh`
