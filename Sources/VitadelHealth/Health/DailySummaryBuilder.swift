@@ -1,8 +1,7 @@
 import Foundation
 
-/// Works out a day's Health payload from known samples. This is the iPhone app's logic
-/// (`HealthKitManager+RecoverySignals`, `AppleHealthDailyVitals` and the payload builder in
-/// `VitadelAPIClient+AppleHealthUpload`), moved off HealthKit queries so tests can feed it samples.
+/// Works out a day's Health payload from known samples. This is the Vitadel iPhone app's
+/// logic, moved off HealthKit queries so tests can feed it samples.
 ///
 /// A day belongs to the device's calendar and time zone. A night belongs to the day it ends on.
 struct DailySummaryBuilder: Sendable {

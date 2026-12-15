@@ -18,7 +18,7 @@ struct VitadelHealthExampleApp: App {
     private let server = MyServer()
 
     init() {
-        // Optional: VitadelHealth.shared.configure(baseURL: stagingURL, logger: { print($0) })
+        // Optional: VitadelHealth.shared.configure(logger: { print($0) })
         VitadelHealth.shared.onTokenExpired = { [server] in try? await server.vitadelToken() }
         // Every launch. Does nothing until connected and asked.
         VitadelHealth.shared.enableBackgroundDelivery()

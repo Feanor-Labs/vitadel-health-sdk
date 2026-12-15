@@ -1,7 +1,6 @@
 import Foundation
 
-/// Ported unchanged from the Vitadel iPhone app (`SleepIntervalUtils`) except that the
-/// unused `totalAsleepSeconds` helper is left out.
+/// Ported unchanged from the Vitadel iPhone app.
 enum SleepIntervals {
     /// Merges overlapping or touching intervals. Health sleep samples overlap across
     /// sources, and counting them twice inflates sleep.

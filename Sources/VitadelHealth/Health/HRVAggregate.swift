@@ -1,6 +1,6 @@
 import Foundation
 
-/// Ported unchanged from the Vitadel iPhone app (`HealthKitHRVAggregate`).
+/// Ported unchanged from the Vitadel iPhone app.
 /// One night's heart rate variability: the median of the night's SDNN samples,
 /// qualified for recovery use when there are at least three samples in two distinct hours.
 struct HRVAggregate: Equatable, Sendable {

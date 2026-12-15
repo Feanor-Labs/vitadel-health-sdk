@@ -31,8 +31,8 @@ public final class VitadelHealth: Sendable {
 
     // MARK: - Setup
 
-    /// Optional. Call once at launch, before anything else, to point the package at a staging
-    /// server or to receive its log lines.
+    /// Optional. Call once at launch, before anything else, to receive the package's log
+    /// lines or to point it at another server.
     public func configure(
         baseURL: URL? = nil,
         logger: (@Sendable (String) -> Void)? = nil

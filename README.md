@@ -1,6 +1,6 @@
 # VitadelHealth for iOS
 
-VitadelHealth is a Swift package. Add it to your iPhone app, and your app's users can send their Apple Health data to the Vitadel Data API. Vitadel turns that data into sleep, recovery and activity scores that you read through the API.
+VitadelHealth is a Swift package. Add it to your iPhone app, and your app's users can send their Apple Health data to the [Vitadel Data API](https://www.vitadel.com/developers). Vitadel turns that data into sleep, recovery and activity scores that you read through the API.
 
 The package has no screens. It asks Health for access when you tell it to, reads the data and workouts, and uploads them. It keeps uploads in a file queue, so a dropped network or a killed app loses nothing.
 
@@ -8,19 +8,26 @@ The package has no screens. It asks Health for access when you tell it to, reads
 
 - iOS 16 or later, on iPhone
 - Xcode 16 or later (Swift 6 toolchain)
-- A Vitadel application with a server API key that has the `link:write` scope
+- A Vitadel application with a server API key that has the `link:write` scope. Make one at [app.vitadel.com/developers](https://app.vitadel.com/developers); the free Developer plan has 10 test users.
 - A server of your own. The server asks Vitadel for a token and hands it to the app. The API key never goes in the app.
 - A HealthKit entitlement with Background Delivery, if you want uploads while the app is closed.
 - No third-party dependencies. The package uses only Apple frameworks.
 
 ## Install
 
-In Xcode, choose **File > Add Package Dependencies**, enter the package repository URL that Vitadel gave you, and add the `VitadelHealth` library to your app target.
+In Xcode, choose **File > Add Package Dependencies**, enter `https://github.com/Feanor-Labs/vitadel-health-sdk`, and add the `VitadelHealth` library to your app target.
 
 In a `Package.swift`:
 
 ```swift
-.package(url: "<package repository URL>", from: "0.1.0")
+dependencies: [
+    .package(url: "https://github.com/Feanor-Labs/vitadel-health-sdk", from: "0.1.0"),
+],
+targets: [
+    .target(name: "YourApp", dependencies: [
+        .product(name: "VitadelHealth", package: "vitadel-health-sdk"),
+    ]),
+]
 ```
 
 Commit your `Package.resolved` file, so local and CI builds use the same release.
@@ -72,7 +79,7 @@ What each call does:
 
 | Call | What it does |
 | --- | --- |
-| `configure(baseURL:logger:)` | Optional. Points the package at a staging server, or sends its log lines to your logger. Call it once, before anything else. The default is `https://app.vitadel.com`. |
+| `configure(baseURL:logger:)` | Optional. Sends the package's log lines to your logger, or points it at another server. Call it once, before anything else. The default is `https://app.vitadel.com`. |
 | `onTokenExpired` | Set it. It is how a lost session comes back. The package calls it when Vitadel no longer knows the session. Return a new token from your server (the same kind you give `connect`), or `nil`. With `nil`, the call that needed a session throws `tokenExpired`. Queued data stays and goes out after a new token arrives. |
 | `connect(token:)` | Trades the token for a session at once and stores the session in the Keychain (this device only, readable after first unlock). Call it once after sign-in, not at every launch. Throws `tokenExpired` if Vitadel refuses the token and `noNetwork` if it cannot be reached. Both leave nothing stored, so you can try the same token again. If the token is for a different person than the one connected before, the first person's queue, sync state and read positions are deleted first. |
 | `requestAuthorization(_:)` | Shows the Health permission sheet. Pass a set of `HealthDataKind` to read fewer kinds. The default is all of them. iOS shows the sheet once. The person changes the answer later in Settings. |
@@ -159,7 +166,7 @@ The simulator's Health app starts empty. To test:
 2. Open the Health app. Choose **Browse**, pick a type such as Steps or Weight, and choose **Add Data**.
 3. Return to your app and call `sync()`. `status.lastSyncAt` changes when Vitadel accepts the upload.
 
-The simulator has no Apple Watch, so it makes no sleep stages and no overnight heart rate variability. Test those, and background delivery, on a real iPhone with a watch. Point `configure(baseURL:)` at a staging server for tests.
+The simulator has no Apple Watch, so it makes no sleep stages and no overnight heart rate variability. Test those, and background delivery, on a real iPhone with a watch. The free Developer plan's 10 test users are for this.
 
 ## App Review notes
 
