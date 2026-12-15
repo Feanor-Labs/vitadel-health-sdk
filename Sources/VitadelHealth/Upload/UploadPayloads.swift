@@ -1,6 +1,6 @@
 import Foundation
 
-// These shapes are the body of `POST /api/v1/sdk/apple-health`. The server reads them with the
+// These shapes are the body of `POST /api/sdk/health/apple-health`. The server reads them with the
 // same code it uses for the Vitadel iPhone app, so a field name or a type that drifts here
 // changes the scores. The contract test compares them to the server's own type block.
 
